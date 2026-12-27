@@ -1,0 +1,116 @@
+# Every job runs a make target, so a failure can be reproduced locally.
+name: CI
+
+on:
+  pull_request:
+  workflow_call: # release.yml runs these checks before it publishes
+  workflow_dispatch:
+  schedule:
+    - cron: "17 4 * * 1" # weekly: longer fuzzing and newly published vulnerabilities
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          check-latest: true
+      - run: make tidy-check fmt-check vet lint lint-ci
+
+  gosec:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          check-latest: true
+      - run: make sec
+
+  security:
+    name: vulnerabilities and secrets
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # gitleaks reads the whole history
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          check-latest: true
+      - run: make vuln
+      - run: make secrets
+
+  test:
+    name: test (go ${{ matrix.go }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        go: ["1.23.x", stable] # the oldest version the README promises, and the newest
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ matrix.go }}
+          check-latest: true
+      - run: make test
+      - run: make cover
+
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          check-latest: true
+      - run: make fuzz FUZZTIME=${{ github.event_name == 'schedule' && '5m' || '30s' }}
+      - name: Keep the failing input
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-failures
+          path: testdata/fuzz
+          if-no-files-found: ignore
+
+  docs:
+    name: docs and scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: make docs lint-sh
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          check-latest: true
+      - run: go vet ./...
+      - name: Check start.ps1 in Windows PowerShell 5
+        shell: powershell
+        run: |
+          $errors = $null
+          $null = [Management.Automation.Language.Parser]::ParseFile("$PWD\scripts\start.ps1", [ref]$null, [ref]$errors)
+          if ($errors) { $errors; exit 1 }
+          .\scripts\start.ps1 -NoLogin
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          check-latest: true
+      - run: make dist

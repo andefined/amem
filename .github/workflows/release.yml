@@ -1,0 +1,53 @@
+# Publishes a release when a pull request is merged into main. The version comes from
+# the labels of the merged pull requests; see "Releases" in README.md.
+#
+# It runs on the push that a merge creates, not on pull_request, so code from an
+# unmerged pull request never sees a token that can write.
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: ci
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Choose the version
+        id: version
+        run: |
+          version=$(./scripts/release-version.sh)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "${version:-Nothing to release}" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/setup-go@v7
+        if: steps.version.outputs.version != ''
+        with:
+          go-version: stable
+          check-latest: true
+          cache: false # do not build published binaries from a shared cache
+      - name: Build and publish
+        if: steps.version.outputs.version != ''
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          make dist VERSION="$VERSION"
+          gh release create "$VERSION" dist/* --target "$GITHUB_SHA" --title "$VERSION" --generate-notes

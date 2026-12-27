@@ -7,13 +7,24 @@ Long-term memory for Claude Code locally. A simple Go MCP server, stores memorie
 Needs Go 1.23+, Docker and [Ollama](https://ollama.com).
 
 ```bash
-docker compose up -d        # Redis 8 on localhost:6390
-ollama pull bge-m3          # multilingual, handles Greek and English (all-minilm is smaller but mainly English)
+./scripts/start.sh          # Redis 8 on localhost:6390, Ollama and the bge-m3 model
 go install .                # puts amem in $(go env GOPATH)/bin
 
 claude mcp add --transport stdio --scope user amem -- "$(go env GOPATH)/bin/amem" serve
 claude mcp list             # run it in a folder Claude Code already trusts
 ```
+
+`start.sh` works on Linux and macOS. On Windows use `scripts\start.ps1`:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\start.ps1
+```
+
+Add `--login` (Windows: `-Login`) to start everything at each login, and `--no-login`
+(`-NoLogin`) to undo that.
+
+The default model, `bge-m3`, is multilingual and handles Greek and English. `all-minilm`
+is smaller but mainly English; to use it, set `AMEM_MODEL` before running the script.
 
 ## Load recent memories at session start
 
@@ -50,7 +61,7 @@ The server already sends usage instructions. To make them stick, add this to `~/
 ## How it behaves
 
 | Kind | Kept | Loaded at start |
-|---|---|---|
+| --- | --- | --- |
 | decision, fact, preference | until superseded or forgotten | yes, newest first |
 | episode | 90 days | no, only through `recall` |
 
@@ -61,7 +72,7 @@ The server already sends usage instructions. To make them stick, add this to `~/
   `ERR-4012` or `funcName` are indexed whole and in parts.
 - **Near-duplicates** are never merged automatically. `remember` returns close
   matches and Claude decides whether to supersede them.
-- **Identical text** is stored once. Storing it again as another kind changes the
+- **Identical text**, apart from spacing, is stored once. Storing it again as another kind changes the
   kind, so an episode can become a fact, but a lasting memory never becomes an episode.
 - **Superseded** memories are kept in Redis but no longer recalled.
 - **Credentials** in common formats are refused. This is a safety net, not a scanner.
@@ -75,6 +86,7 @@ amem list              # what is stored for this repository
 amem recall "why nats"
 amem forget <id>
 amem reindex           # after changing AMEM_MODEL
+amem version
 ```
 
 Settings: `AMEM_REDIS_URL`, `AMEM_OLLAMA_URL`, `AMEM_MODEL`, `AMEM_PROJECT`.
@@ -106,8 +118,42 @@ docker compose up -d
 
 ## Tests
 
-The tests flush the database they are pointed at, so use a disposable one.
+`make test` starts a throwaway Redis container and removes it afterwards. To use
+your own, set `AMEM_TEST_REDIS=redis://host:port/db`. **The tests flush that database.**
+
+## Development
+
+`make` lists every target. The main ones:
 
 ```bash
-AMEM_TEST_REDIS=redis://localhost:6390/9 go test -race ./...
+make hooks          # once per clone: enable the pre-commit hook
+make fmt            # gofmt + goimports
+make lint           # all linters, gosec included (make sec: only gosec)
+make test           # all tests with the race detector
+make fuzz           # fuzz the tokenizer, the Redis parser and the MCP input
+make bench          # benchmarks; bench-save and bench-compare track changes
+make check          # all of the above except bench and fuzz, plus security scans
+```
+
+The hook checks the staged files for credentials (gitleaks), formatting, lint and
+gosec findings, an untidy `go.mod`, and runs the tests that need no Redis. The
+linters and scanners are pinned in the `Makefile` and built into `./bin`.
+
+## Releases
+
+Merging a pull request into `main` runs CI and then publishes a GitHub release with
+Linux, macOS and Windows binaries. Labels on the pull request choose the version:
+
+| Label | Next version |
+| --- | --- |
+| none | patch |
+| `release:minor` | minor |
+| `release:major` | major |
+| `release:skip` | no release |
+
+The first release is `v0.1.0`. Direct pushes to `main` run CI but do not release by
+themselves. Create the labels once per repository:
+
+```bash
+for l in minor major skip; do gh label create "release:$l"; done
 ```

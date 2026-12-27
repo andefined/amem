@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -74,7 +75,7 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 	for {
 		line, err := r.ReadBytes('\n')
 		if len(strings.TrimSpace(string(line))) > 0 {
-			if resp := s.handle(ctx, line); resp != nil {
+			if resp := s.reply(ctx, line); resp != nil {
 				if err := enc.Encode(resp); err != nil {
 					return err
 				}
@@ -87,6 +88,31 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 			return err
 		}
 	}
+}
+
+// reply answers one line, which is a single message or, for clients that speak
+// 2025-03-26, a batch. It returns nil when there is nothing to answer.
+func (s *Server) reply(ctx context.Context, line []byte) any {
+	var batch []json.RawMessage
+	if !bytes.HasPrefix(bytes.TrimSpace(line), []byte("[")) || json.Unmarshal(line, &batch) != nil {
+		if r := s.handle(ctx, line); r != nil {
+			return r
+		}
+		return nil
+	}
+	if len(batch) == 0 {
+		return &rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{-32600, "empty batch"}}
+	}
+	var out []*rpcResponse
+	for _, msg := range batch {
+		if r := s.handle(ctx, msg); r != nil {
+			out = append(out, r)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // handle returns nil for notifications, which must not be answered.
@@ -111,7 +137,7 @@ func (s *Server) handle(ctx context.Context, line []byte) *rpcResponse {
 		resp.Result = map[string]any{
 			"protocolVersion": p.ProtocolVersion,
 			"capabilities":    map[string]any{"tools": map[string]any{}},
-			"serverInfo":      map[string]any{"name": "amem", "version": version},
+			"serverInfo":      map[string]any{"name": "amem", "version": buildVersion()},
 			"instructions":    instructions,
 		}
 	case "ping":

@@ -10,12 +10,25 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"time"
 	"unicode/utf8"
 )
 
-const version = "0.1.0"
+// version is set by release builds; see buildVersion.
+var version = ""
+
+// buildVersion falls back to what the Go toolchain recorded, for `go install`.
+func buildVersion() string {
+	if version != "" {
+		return version
+	}
+	if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" {
+		return bi.Main.Version
+	}
+	return "dev"
+}
 
 const usage = `usage: amem <command>
   serve            run the MCP server on stdio (used by Claude Code)
@@ -24,6 +37,7 @@ const usage = `usage: amem <command>
   list             list active memories, newest first
   forget <id>      delete a memory
   reindex          rebuild all indexes, e.g. after changing the model
+  version          print the version
 
 environment:
   AMEM_REDIS_URL   default redis://127.0.0.1:6390/0
@@ -84,7 +98,8 @@ func run(args []string) error {
 		return nil
 	case "list":
 		for _, p := range []string{project, GlobalProject} {
-			ms, err := st.Recent(ctx, p, 1000)
+			var ms []Memory
+			err := st.Each(ctx, p, func(m Memory) bool { ms = append(ms, m); return true })
 			if err != nil {
 				return err
 			}
@@ -106,6 +121,9 @@ func run(args []string) error {
 			fmt.Printf("indexed %d memories with %s\n", n, st.E.Model)
 		}
 		return err
+	case "version", "--version":
+		fmt.Println(buildVersion())
+		return nil
 	case "help", "-h", "--help":
 		fmt.Println(usage)
 		return nil
@@ -168,7 +186,7 @@ func projectID(ctx context.Context) string {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	cmd := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--path-format=absolute", "--git-common-dir") //nolint:gosec // no shell, and dir is only ever the value of -C
 	if out, err := cmd.Output(); err == nil {
 		dir = strings.TrimSuffix(strings.TrimSpace(string(out)), "/.git")
 	}

@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -23,6 +24,7 @@ const GlobalProject = "global"
 
 const (
 	maxTextRunes = 2000
+	maxSource    = 300
 	episodeTTL   = 90 * 24 * time.Hour
 	rrfK         = 60 // standard reciprocal rank fusion constant
 )
@@ -64,7 +66,7 @@ func (s *Store) vecKey(p string) string { return "amem:vec:" + s.E.Model + ":" +
 
 // secretRE catches the credentials most likely to be pasted into a session.
 // It is a safety net, not a scanner.
-var secretRE = regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY|\bAKIA[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9]{30,}|\bgithub_pat_[A-Za-z0-9_]{30,}|\bsk-[A-Za-z0-9_-]{20,}|\bxox[abprs]-[A-Za-z0-9-]{10,}|://[^/\s:@]+:[^/\s@]+@`)
+var secretRE = regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY|\bAKIA[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9]{30,}|\bgithub_pat_[A-Za-z0-9_]{30,}|\bsk-[A-Za-z0-9_-]{20,}|\bxox[abprs]-[A-Za-z0-9-]{10,}|://[^/\s:@]*:[^/\s@]+@`)
 
 // AddResult reports what Add did.
 type AddResult struct {
@@ -85,12 +87,46 @@ func (s *Store) Add(ctx context.Context, m Memory, supersedes []string) (AddResu
 		return res, errors.New("text is empty")
 	case utf8.RuneCountInString(m.Text) > maxTextRunes:
 		return res, fmt.Errorf("text is over %d characters; store separate self-contained statements", maxTextRunes)
+	case utf8.RuneCountInString(m.Source) > maxSource:
+		return res, fmt.Errorf("source is over %d characters", maxSource)
 	case !slices.Contains(Kinds, m.Kind):
 		return res, fmt.Errorf("kind must be one of %s", strings.Join(Kinds, ", "))
 	case secretRE.MatchString(m.Text) || secretRE.MatchString(m.Source):
 		return res, errors.New("this looks like it contains a credential; not stored")
 	}
 
+	keys := []string{dupKey(m.Project)}
+	for _, id := range supersedes {
+		keys = append(keys, memKey(id))
+	}
+	embed := sync.OnceValues(func() (string, error) { return s.E.Embed(ctx, m.Text) })
+	err := s.atomically(ctx, keys, func() (err error) {
+		res, err = s.tryAdd(ctx, m, supersedes, embed)
+		return err
+	})
+	return res, err
+}
+
+// atomically runs fn, which reads and then calls write, and runs it again if another
+// session changed one of the keys in between.
+func (s *Store) atomically(ctx context.Context, keys []string, fn func() error) error {
+	defer s.R.Unwatch(ctx)
+	for range 10 {
+		s.R.Unwatch(ctx)
+		if err := s.R.Watch(ctx, keys...); err != nil {
+			return err
+		}
+		if err := fn(); !errors.Is(err, errAborted) {
+			return err
+		}
+	}
+	return errBusy
+}
+
+var errBusy = errors.New("other sessions kept writing; nothing was changed, try again")
+
+func (s *Store) tryAdd(ctx context.Context, m Memory, supersedes []string, embed func() (string, error)) (AddResult, error) {
+	var res AddResult
 	var old []Memory
 	for _, id := range supersedes {
 		o, err := s.Get(ctx, id)
@@ -114,6 +150,9 @@ func (s *Store) Add(ctx context.Context, m Memory, supersedes []string) (AddResu
 		return res, err
 	}
 	if id, ok := dup.(string); ok {
+		if err := s.R.Watch(ctx, memKey(id)); err != nil {
+			return res, err
+		}
 		// The index entry can outlive an expired episode, so confirm the memory exists.
 		if cur, err := s.Get(ctx, id); err == nil {
 			// Storing the text again under another kind changes the kind, but a
@@ -142,7 +181,7 @@ func (s *Store) Add(ctx context.Context, m Memory, supersedes []string) (AddResu
 		}
 	}
 
-	vec, err := s.E.Embed(ctx, m.Text)
+	vec, err := embed()
 	if err != nil {
 		res.Warning = "stored for keyword search only (" + err.Error() + "); run `amem reindex` once embeddings work"
 	} else if near, err := s.vector(ctx, m.Project, vec, "", 4); err == nil {
@@ -209,7 +248,8 @@ func (s *Store) retireCmds(m Memory, by string) [][]string {
 }
 
 // write applies cmds atomically and bumps the counter that tells a running
-// Reindex to start over from the current state.
+// Reindex to start over from the current state. The keys that cmds depend on must
+// be under Watch.
 func (s *Store) write(ctx context.Context, cmds [][]string) error {
 	if len(cmds) == 0 {
 		return nil
@@ -247,7 +287,7 @@ func (s *Store) load(ctx context.Context, ids []string) ([]Memory, error) {
 		if len(kv) == 0 {
 			continue
 		}
-		m := Memory{ID: ids[i], Cosine: math.NaN()}
+		m := Memory{ID: ids[i], Cosine: math.NaN()} //nolint:gosec // Pipe returns one reply per id
 		for j := 0; j+1 < len(kv); j += 2 {
 			switch v := kv[j+1]; kv[j] {
 			case "project":
@@ -272,24 +312,18 @@ func (s *Store) load(ctx context.Context, ids []string) ([]Memory, error) {
 
 // Forget permanently deletes a memory and its index entries.
 func (s *Store) Forget(ctx context.Context, id string) (Memory, error) {
-	m, err := s.Get(ctx, id)
-	if err != nil {
-		return m, err
-	}
-	cmds := [][]string{{"DEL", memKey(id)}}
-	if m.SupersededBy == "" {
-		cmds = append(s.unindexCmds(m), cmds...)
-	}
-	return m, s.write(ctx, cmds)
-}
-
-// Recent returns up to n active memories of a project, newest first.
-func (s *Store) Recent(ctx context.Context, project string, n int) ([]Memory, error) {
-	v, err := s.R.Do(ctx, "ZREVRANGE", idsKey(project), "0", strconv.Itoa(n-1))
-	if err != nil {
-		return nil, err
-	}
-	return s.load(ctx, toStrings(v))
+	var m Memory
+	err := s.atomically(ctx, []string{memKey(id)}, func() (err error) {
+		if m, err = s.Get(ctx, id); err != nil {
+			return err
+		}
+		cmds := [][]string{{"DEL", memKey(id)}}
+		if m.SupersededBy == "" {
+			cmds = append(s.unindexCmds(m), cmds...)
+		}
+		return s.write(ctx, cmds)
+	})
+	return m, err
 }
 
 // Each calls fn for the active memories of a project, newest first, until fn
@@ -491,10 +525,11 @@ func (s *Store) sweep(ctx context.Context, projects, ids []string, alive []Memor
 // Other sessions may keep writing: the indexes are swapped in one transaction that
 // only succeeds if nothing was written since the memories were last read.
 func (s *Store) Reindex(ctx context.Context) (int, error) {
-	defer func() { _, _ = s.R.Do(ctx, "UNWATCH") }()
+	defer s.R.Unwatch(ctx)
 	vecs := map[string]string{} // by id; the text of a memory never changes
 	for aborts := 0; aborts < 10; {
-		if _, err := s.R.Do(ctx, "WATCH", writesKey); err != nil {
+		s.R.Unwatch(ctx)
+		if err := s.R.Watch(ctx, writesKey); err != nil {
 			return 0, err
 		}
 		active, err := s.active(ctx)
@@ -539,7 +574,7 @@ func (s *Store) Reindex(ctx context.Context) (int, error) {
 		}
 		return len(active), err
 	}
-	return 0, errors.New("other sessions kept writing; the indexes are unchanged, try again")
+	return 0, errBusy
 }
 
 // active loads every memory that has not been superseded, in all projects.
@@ -599,8 +634,10 @@ func newID() string {
 	return strconv.FormatInt(time.Now().UnixMilli(), 36) + hex.EncodeToString(b[:])
 }
 
+// digest identifies a text apart from its spacing. Case counts: `git branch -d` is
+// not `git branch -D`.
 func digest(text string) string {
-	h := sha256.Sum256([]byte(strings.ToLower(strings.Join(strings.Fields(text), " "))))
+	h := sha256.Sum256([]byte(strings.Join(strings.Fields(text), " ")))
 	return hex.EncodeToString(h[:8])
 }
 

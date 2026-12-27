@@ -1,0 +1,19 @@
+#!/bin/sh
+# Checks exactly what is being committed: the staged files are exported to a
+# temporary directory, so unstaged edits neither hide a problem nor cause one.
+# Enable with `make hooks`. The tests that need Redis run in `make check`.
+set -eu
+
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 130' INT TERM
+git checkout-index --all --prefix="$tmp/"
+
+# Git exports these to hooks; they would point the tools back at this repository.
+unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE GIT_PREFIX
+mkdir -p bin
+ln -s "$root/bin" "$tmp/bin" # reuse the pinned tools
+make --no-print-directory -C "$tmp" secrets-tree precommit

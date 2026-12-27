@@ -1,0 +1,8 @@
+/bin/
+/dist/
+/amem
+coverage.out
+coverage.html
+bench-*.txt
+# Backups contain your memories.
+*.rdb

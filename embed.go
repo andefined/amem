@@ -39,7 +39,7 @@ func (e *Embedder) Embed(ctx context.Context, text string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("embedding: %w", err)
 	}
-	defer res.Body.Close()
+	defer func() { _ = res.Body.Close() }()
 	if res.StatusCode != http.StatusOK {
 		msg, _ := io.ReadAll(io.LimitReader(res.Body, 300))
 		return "", fmt.Errorf("embedding: %s: %s", res.Status, bytes.TrimSpace(msg))

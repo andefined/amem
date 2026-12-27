@@ -10,15 +10,17 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // fakeOllama embeds text as a hashed bag of words, so shared words mean similarity.
-func fakeOllama(t *testing.T, down *atomic.Bool) string {
+func fakeOllama(t testing.TB, down *atomic.Bool) string {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if down.Load() {
@@ -40,7 +42,7 @@ func fakeOllama(t *testing.T, down *atomic.Bool) string {
 }
 
 // newStore needs a disposable Redis 8: it flushes the selected database.
-func newStore(t *testing.T) (*Store, *atomic.Bool) {
+func newStore(t testing.TB) (*Store, *atomic.Bool) {
 	t.Helper()
 	url := os.Getenv("AMEM_TEST_REDIS")
 	if url == "" {
@@ -58,7 +60,7 @@ func newStore(t *testing.T) (*Store, *atomic.Bool) {
 	return &Store{R: r, E: NewEmbedder(fakeOllama(t, down), "fake")}, down
 }
 
-func mustAdd(t *testing.T, s *Store, project, kind, text string, supersedes ...string) AddResult {
+func mustAdd(t testing.TB, s *Store, project, kind, text string, supersedes ...string) AddResult {
 	t.Helper()
 	res, err := s.Add(context.Background(), Memory{Project: project, Kind: kind, Text: text}, supersedes)
 	if err != nil {
@@ -93,6 +95,65 @@ func TestTokens(t *testing.T) {
 	} {
 		if got := Tokens(tc.in); !slices.Equal(got, tc.want) {
 			t.Errorf("Tokens(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestNextVersion(t *testing.T) {
+	for _, tc := range []struct{ last, labels, want string }{
+		{"", "", ""},
+		{"", "bug\n", "v0.1.0"},
+		{"v0.1.0", "\n", "v0.1.1"}, // one pull request without labels
+		{"v0.1.9", "bug\nrelease:minor,docs\n\n", "v0.2.0"},
+		{"v1.2.3", "release:major\nrelease:minor\n", "v2.0.0"},
+		{"v1.2.3", "release:skip\n", ""},
+		{"v1.2.3", "release:skip\ndocs\n", "v1.2.4"},
+	} {
+		cmd := exec.Command("./scripts/next-version.sh", tc.last) //nolint:gosec,noctx // fixed script, test inputs
+		cmd.Stdin = strings.NewReader(tc.labels)
+		out, err := cmd.Output()
+		if got := strings.TrimSpace(string(out)); err != nil || got != tc.want {
+			t.Errorf("after %q with %q: %q %v, want %q", tc.last, tc.labels, got, err, tc.want)
+		}
+	}
+}
+
+// The README must mention every command and setting that the usage text lists.
+func TestReadmeMatchesUsage(t *testing.T) {
+	readme, err := os.ReadFile("README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := 0
+	for _, line := range strings.Split(usage, "\n") {
+		f := strings.Fields(line)
+		if !strings.HasPrefix(line, "  ") || len(f) == 0 {
+			continue
+		}
+		found++
+		want := f[0]
+		if !strings.HasPrefix(want, "AMEM_") {
+			want = "amem " + want
+		}
+		if !strings.Contains(strings.ReplaceAll(string(readme), "amem\" serve", "amem serve"), want) {
+			t.Errorf("README.md does not mention %q", want)
+		}
+	}
+	if found < 10 {
+		t.Errorf("only %d entries found in the usage text", found)
+	}
+}
+
+func TestSecretURLs(t *testing.T) {
+	for text, want := range map[string]bool{
+		"postgres://app:hunter2@db/x":         true,
+		"redis://:hunter2@cache:6379/0":       true, // no username
+		"http://localhost:8080/users/@me":     false,
+		"redis://127.0.0.1:6390/0":            false,
+		"ssh://git@github.com/andefined/amem": false,
+	} {
+		if got := secretRE.MatchString(text); got != want {
+			t.Errorf("secretRE on %q = %v, want %v", text, got, want)
 		}
 	}
 }
@@ -141,7 +202,7 @@ func TestDuplicateAndSupersede(t *testing.T) {
 	s, _ := newStore(t)
 	ctx := context.Background()
 	old := mustAdd(t, s, "p", "decision", "The feed service talks JSON over websockets")
-	if d := mustAdd(t, s, "p", "decision", "the feed  service talks JSON over WebSockets"); !d.Duplicate || d.ID != old.ID {
+	if d := mustAdd(t, s, "p", "decision", "The feed  service talks JSON\nover websockets"); !d.Duplicate || d.ID != old.ID {
 		t.Errorf("duplicate not detected: %+v", d)
 	}
 	n := mustAdd(t, s, "p", "decision", "The feed service talks protobuf over websockets")
@@ -311,7 +372,8 @@ func TestSessionContextSeesPastEpisodes(t *testing.T) {
 func TestSessionContextLongMemory(t *testing.T) {
 	s, _ := newStore(t)
 	mustAdd(t, s, GlobalProject, "preference", "Short preference")
-	mustAdd(t, s, GlobalProject, "preference", strings.Repeat("y", maxTextRunes)) // does not fit after the first
+	mustAdd(t, s, GlobalProject, "preference", strings.Repeat("y", maxTextRunes)) // does not fit after the next
+	time.Sleep(2 * time.Millisecond)                                              // within one millisecond the order is random
 	mustAdd(t, s, GlobalProject, "preference", strings.Repeat("x", maxTextRunes))
 	out, err := sessionContext(context.Background(), s, "p")
 	if err != nil || !strings.Contains(out, "Short preference") || !strings.Contains(out, "xxx… (cut") {
@@ -376,7 +438,7 @@ func TestReindexKeepsConcurrentWrites(t *testing.T) {
 	}
 
 	// A write after the final read must abort the swap.
-	if _, err := s.R.Do(ctx, "WATCH", writesKey); err != nil {
+	if err := s.R.Watch(ctx, writesKey); err != nil {
 		t.Fatal(err)
 	}
 	mustAdd(t, other, "p", "fact", "Artifacts live in S3")

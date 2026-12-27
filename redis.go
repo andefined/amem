@@ -25,9 +25,10 @@ type Redis struct {
 	addr, user, pass string
 	db               int
 
-	mu   sync.Mutex
-	conn net.Conn
-	r    *bufio.Reader
+	mu       sync.Mutex
+	conn     net.Conn
+	r        *bufio.Reader
+	watching bool // keys are under WATCH on conn
 }
 
 // NewRedis parses redis://[user[:pass]@]host[:port][/db]. It does not connect.
@@ -79,17 +80,52 @@ func (c *Redis) Pipe(ctx context.Context, cmds [][]string) ([]any, error) {
 	return res, nil
 }
 
-// errAborted means a key under WATCH changed, so the transaction did nothing.
+// errAborted means a watched key changed or the watch was lost, so a transaction
+// did nothing and the caller should start over.
 var errAborted = errors.New("redis: transaction aborted")
 
-// Tx runs cmds atomically inside MULTI/EXEC. Redis does not roll back a command
-// that fails at execution time, so callers must validate their inputs first.
+// Watch makes the next Tx fail with errAborted if any of the keys changes before it.
+// Calls add up until Tx or Unwatch.
+func (c *Redis) Watch(ctx context.Context, keys ...string) error {
+	if _, err := c.Do(ctx, append([]string{"WATCH"}, keys...)...); err != nil {
+		return err
+	}
+	c.setWatching(true)
+	return nil
+}
+
+// Unwatch forgets all watched keys.
+func (c *Redis) Unwatch(ctx context.Context) {
+	if c.isWatching() {
+		_, _ = c.Do(ctx, "UNWATCH") // on failure the connection is dropped, which has the same effect
+		c.setWatching(false)
+	}
+}
+
+func (c *Redis) isWatching() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.watching
+}
+
+func (c *Redis) setWatching(on bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.watching = on && c.conn != nil
+}
+
+// Tx runs cmds atomically inside MULTI/EXEC, after a Watch. Redis does not roll back
+// a command that fails at execution time, so callers must validate their inputs first.
 func (c *Redis) Tx(ctx context.Context, cmds [][]string) error {
+	if !c.isWatching() {
+		return errAborted
+	}
 	all := make([][]string, 0, len(cmds)+2)
 	all = append(all, []string{"MULTI"})
 	all = append(all, cmds...)
 	all = append(all, []string{"EXEC"})
 	res, err := c.Pipe(ctx, all)
+	c.setWatching(false) // EXEC ends the watch, whatever its outcome
 	if err != nil {
 		return err
 	}
@@ -116,18 +152,19 @@ func (c *Redis) drop() {
 	if c.conn != nil {
 		_ = c.conn.Close()
 		c.conn = nil
+		c.watching = false // the server forgets WATCH with the connection
 	}
 }
 
 // pipeline retries once on a reused connection, which may have died while idle.
-// Every write this program issues is safe to repeat: all are idempotent except the
-// write counter, where an extra increment changes nothing that matters.
+// It does not retry under WATCH: a new connection watches nothing, so a transaction
+// repeated there could overwrite what another session has just written.
 func (c *Redis) pipeline(ctx context.Context, cmds [][]string) ([]any, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	reused := c.conn != nil
+	retry := c.conn != nil && !c.watching
 	res, err := c.try(ctx, cmds)
-	if err != nil && reused && ctx.Err() == nil {
+	if err != nil && retry && ctx.Err() == nil {
 		res, err = c.try(ctx, cmds)
 	}
 	return res, err
@@ -209,6 +246,10 @@ func (c *Redis) exchange(ctx context.Context, cmds [][]string) ([]any, error) {
 	return out, nil
 }
 
+// maxBulk is far above anything amem stores; it stops a corrupt length from
+// allocating all memory.
+const maxBulk = 16 << 20
+
 // readReply parses one RESP2 reply. Error replies come back as RedisError values
 // so that errors nested in an EXEC array are not lost.
 func readReply(r *bufio.Reader) (any, error) {
@@ -232,6 +273,9 @@ func readReply(r *bufio.Reader) (any, error) {
 		if err != nil || n < 0 {
 			return nil, err
 		}
+		if n > maxBulk {
+			return nil, fmt.Errorf("reply of %d bytes is too large", n)
+		}
 		buf := make([]byte, n+2)
 		if _, err := io.ReadFull(r, buf); err != nil {
 			return nil, err
@@ -242,11 +286,13 @@ func readReply(r *bufio.Reader) (any, error) {
 		if err != nil || n < 0 {
 			return nil, err
 		}
-		arr := make([]any, n)
-		for i := range arr {
-			if arr[i], err = readReply(r); err != nil {
+		arr := make([]any, 0, min(n, 1024)) // grow with the data, not with the claimed size
+		for range n {
+			v, err := readReply(r)
+			if err != nil {
 				return nil, err
 			}
+			arr = append(arr, v)
 		}
 		return arr, nil
 	}
