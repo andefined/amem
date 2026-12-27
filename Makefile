@@ -22,7 +22,8 @@ BENCHSTAT := $(BIN)/benchstat-$(BENCHSTAT_VERSION)
 # Runs a command against a disposable Redis; the tests flush the database they use.
 WITH_REDIS := ./scripts/with-redis.sh
 
-VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null)
+# Tag names may hold shell syntax, so anything unusual is rejected.
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null | grep -E '^[A-Za-z0-9._+-]+$$' || echo dev)
 LDFLAGS = -s -w -X main.version=$(VERSION)
 PLATFORMS ?= linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64
 
