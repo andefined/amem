@@ -1,0 +1,13 @@
+name: amem
+services:
+  redis:
+    image: redis:8
+    restart: unless-stopped
+    # Port 6390 so it never collides with a Redis you already run on 6379.
+    # Loopback only: this Redis has no password.
+    ports:
+      - 127.0.0.1:6390:6379
+    volumes: ["data:/data"]
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+volumes:
+  data:
