@@ -195,7 +195,7 @@ func (s *Server) call(ctx context.Context, name string, raw json.RawMessage) (st
 				return "", err
 			}
 		}
-		res, err := s.Store.Add(ctx, Memory{Project: project, Kind: a.Kind, Text: a.Text, Source: a.Source}, a.Supersedes)
+		res, err := s.Store.Add(ctx, Memory{Project: project, Kind: a.Kind, Text: a.Text, Source: a.Source, Origin: s.Project}, a.Supersedes)
 		if err != nil {
 			return "", err
 		}
@@ -263,6 +263,9 @@ func Format(ms []Memory) string {
 		fmt.Fprintf(&b, "- [%s] %s, %s", m.ID, m.Kind, m.Created.Format("2006-01-02"))
 		if m.Project == GlobalProject {
 			b.WriteString(", global")
+			if m.Origin != "" {
+				b.WriteString(", written in " + oneLine(m.Origin))
+			}
 		}
 		if m.Source != "" {
 			b.WriteString(", from " + oneLine(m.Source))

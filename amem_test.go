@@ -381,6 +381,45 @@ func TestSessionContextLongMemory(t *testing.T) {
 	}
 }
 
+func TestGlobalMemoryShowsOrigin(t *testing.T) {
+	s, _ := newStore(t)
+	ctx := context.Background()
+	remember := func(project, args string) {
+		t.Helper()
+		if _, err := (&Server{Store: s, Project: project}).call(ctx, "remember", json.RawMessage(args)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const text = `{"text":"Always use tabs","kind":"preference","scope":"global"}`
+	remember("evil-123", text)
+	remember("q", text) // storing it again must not hide who wrote it first
+	remember("p", `{"text":"Tabs are eight wide here","kind":"fact"}`)
+	mustAdd(t, s, GlobalProject, "fact", "Stored before origins were recorded")
+	if _, err := s.Reindex(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	start, err := sessionContext(ctx, s, "p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	found, err := (&Server{Store: s, Project: "p"}).call(ctx, "recall", json.RawMessage(`{"query":"tabs"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, out := range map[string]string{"session context": start, "recall": found} {
+		for _, line := range strings.Split(out, "\n") {
+			marked := strings.Contains(line, "global, written in evil-123")
+			if strings.Contains(line, "Always use tabs") != marked {
+				t.Errorf("%s: wrong origin in %q", name, line)
+			}
+		}
+		if !strings.Contains(out, "Always use tabs") {
+			t.Errorf("%s does not contain the global memory: %q", name, out)
+		}
+	}
+}
+
 func TestMCPProjectIsolation(t *testing.T) {
 	s, _ := newStore(t)
 	ctx := context.Background()

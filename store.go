@@ -35,6 +35,7 @@ var Kinds = []string{"decision", "fact", "preference", "episode"}
 // Memory is one stored statement.
 type Memory struct {
 	ID, Project, Kind, Text, Source string
+	Origin                          string // the project that wrote a global memory
 	Created                         time.Time
 	SupersededBy                    string
 	Cosine                          float64 // set by vector search; NaN otherwise
@@ -199,6 +200,9 @@ func (s *Store) tryAdd(ctx context.Context, m Memory, supersedes []string, embed
 	m.ID, m.Created = newID(), time.Now()
 	cmds := [][]string{{"HSET", memKey(m.ID), "project", m.Project, "kind", m.Kind, "text", m.Text,
 		"source", m.Source, "created", strconv.FormatInt(m.Created.UnixMilli(), 10)}}
+	if m.Project == GlobalProject && m.Origin != "" {
+		cmds = append(cmds, []string{"HSET", memKey(m.ID), "origin", m.Origin})
+	}
 	if m.Kind == "episode" {
 		cmds = append(cmds, []string{"EXPIRE", memKey(m.ID), strconv.Itoa(int(episodeTTL.Seconds()))})
 	}
@@ -298,6 +302,8 @@ func (s *Store) load(ctx context.Context, ids []string) ([]Memory, error) {
 				m.Text = v
 			case "source":
 				m.Source = v
+			case "origin":
+				m.Origin = v
 			case "superseded_by":
 				m.SupersededBy = v
 			case "created":
