@@ -68,6 +68,8 @@ The server already sends usage instructions. To make them stick, add this to `~/
 - **Scope:** per git repository, shared by its worktrees, plus a `global` scope.
   The project id comes from the repository path, so set `AMEM_PROJECT` if you
   move the repository.
+- **Global memories** load in every project, so each one shows the project that wrote
+  it (`written in myrepo-1a2b3c`). If one looks wrong, delete it with `amem forget <id>`.
 - **Recall** merges vector similarity with keyword matching. Identifiers such as
   `ERR-4012` or `funcName` are indexed whole and in parts.
 - **Near-duplicates** are never merged automatically. `remember` returns close
