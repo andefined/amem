@@ -152,10 +152,3 @@ Linux, macOS and Windows binaries. Labels on the pull request choose the version
 | `release:minor` | minor |
 | `release:major` | major |
 | `release:skip` | no release |
-
-The first release is `v0.1.0`. Direct pushes to `main` run CI but do not release by
-themselves. Create the labels once per repository:
-
-```bash
-for l in minor major skip; do gh label create "release:$l"; done
-```
